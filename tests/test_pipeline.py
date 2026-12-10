@@ -119,7 +119,15 @@ def test_gui_smoke(tmp_path, monkeypatch):
 
     from discord_data_recovery import gui
 
+    import pathlib
+
+    # Keep the test away from the real machine: no auto-detected Discord or browser
+    # folders, and the default output lands in tmp_path on every OS (Windows uses
+    # USERPROFILE, not HOME, for Path.home()).
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(pathlib.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setattr(gui.sources, "discover", lambda *a, **k: [])
     monkeypatch.setattr(webbrowser, "open", lambda *a, **k: True)
     inputs = build_inputs(tmp_path)
     monkeypatch.setattr(filedialog, "askdirectory", lambda **k: str(inputs[0]))
