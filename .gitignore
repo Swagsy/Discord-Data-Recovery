@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.spec.bak
+# output of recovery runs and backups can contain personal data and login tokens
+discord-recovery-*/
+Discord Recovery */
+discord-raw-backup-*
+sample_profile/
