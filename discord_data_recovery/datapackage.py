@@ -18,7 +18,23 @@ from .util import ProgressFn, _noop, is_snowflake
 
 
 def is_package_root(files: list[str], dirs: list[str]) -> bool:
-    return "messages" in dirs or "servers" in dirs
+    # Older exports use lower case folder names, newer ones "Messages", "Servers", "Account".
+    lowered = {d.lower() for d in dirs}
+    return "messages" in lowered or "servers" in lowered
+
+
+def child(parent: pathlib.Path, name: str) -> pathlib.Path:
+    """``parent / name``, matched case-insensitively (export folder names changed case over time)."""
+    direct = parent / name
+    if direct.exists():
+        return direct
+    try:
+        for entry in parent.iterdir():
+            if entry.name.lower() == name.lower():
+                return entry
+    except OSError:
+        pass
+    return direct
 
 
 def _load_json(path: pathlib.Path) -> Any:
@@ -36,24 +52,24 @@ def read(roots: list[pathlib.Path], say: ProgressFn = _noop) -> dict:
     csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
     for root in roots:
-        user = _load_json(root / "account" / "user.json")
+        user = _load_json(child(child(root, "account"), "user.json"))
         if isinstance(user, dict) and is_snowflake(str(user.get("id"))):
             account = {"id": str(user["id"]), "username": str(user.get("username") or "")}
 
-        index = _load_json(root / "servers" / "index.json")
+        index = _load_json(child(child(root, "servers"), "index.json"))
         if isinstance(index, dict):
             for gid, name in index.items():
                 if is_snowflake(str(gid)) and isinstance(name, str):
                     guilds[str(gid)] = name
 
-        msg_index = _load_json(root / "messages" / "index.json") or {}
-        messages_dir = root / "messages"
+        messages_dir = child(root, "messages")
+        msg_index = _load_json(child(messages_dir, "index.json")) or {}
         if not messages_dir.is_dir():
             continue
         for chan_dir in messages_dir.iterdir():
-            if not (chan_dir.is_dir() and chan_dir.name.startswith("c")):
+            if not (chan_dir.is_dir() and chan_dir.name[:1].lower() == "c"):
                 continue
-            meta = _load_json(chan_dir / "channel.json") or {}
+            meta = _load_json(child(chan_dir, "channel.json")) or {}
             cid = str(meta.get("id") or chan_dir.name[1:])
             if not is_snowflake(cid):
                 continue
@@ -61,7 +77,7 @@ def read(roots: list[pathlib.Path], say: ProgressFn = _noop) -> dict:
             channels[cid] = {"id": cid, "name": name or meta.get("name") or "", "type": meta.get("type"),
                              "guild_id": (meta.get("guild") or {}).get("id") if isinstance(meta.get("guild"), dict) else None}
             rows: list[dict] = []
-            csv_path, json_path = chan_dir / "messages.csv", chan_dir / "messages.json"
+            csv_path, json_path = child(chan_dir, "messages.csv"), child(chan_dir, "messages.json")
             try:
                 if csv_path.exists():
                     with csv_path.open(encoding="utf-8", newline="") as fh:

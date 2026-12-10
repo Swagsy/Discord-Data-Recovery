@@ -26,7 +26,8 @@ WANTED_KEYS = {
 }
 
 
-def read_raw(dirs: list[pathlib.Path], say: ProgressFn = _noop) -> dict[str, list[tuple[int, str]]]:
+def read_raw(dirs: list[pathlib.Path], say: ProgressFn = _noop,
+             problems: list[str] | None = None) -> dict[str, list[tuple[int, str]]]:
     """Every stored version of every wanted Discord Local Storage key: ``{key: [(seq, value), ...]}``."""
     from ccl_chromium_reader import ccl_chromium_localstorage as ls
 
@@ -36,6 +37,8 @@ def read_raw(dirs: list[pathlib.Path], say: ProgressFn = _noop) -> dict[str, lis
             db = ls.LocalStoreDb(folder)
         except Exception as exc:  # noqa: BLE001
             say(f"  could not open Local Storage folder {folder.name}: {exc}")
+            if problems is not None:
+                problems.append(f"could not read a Local Storage database ({exc}).")
             continue
         try:
             # iter_all_records does not depend on the metadata records, which compaction can remove
@@ -48,6 +51,8 @@ def read_raw(dirs: list[pathlib.Path], say: ProgressFn = _noop) -> dict[str, lis
                 versions.setdefault(key, {})[rec.leveldb_seq_number] = rec.value
         except Exception as exc:  # noqa: BLE001
             say(f"  Local Storage read problem in {folder.name}: {exc}")
+            if problems is not None:
+                problems.append(f"part of a Local Storage database could not be read ({exc}).")
         finally:
             try:
                 db.close()
@@ -287,3 +292,60 @@ def parse_versions(versions: dict[str, list[tuple[int, str]]], say: ProgressFn =
         "searches": global_part["searches"],
         "per_account": per_account,
     }
+
+
+def _merge_account(into: dict, other: dict) -> None:
+    """Combine one account's results from two different Local Storage databases."""
+    for key, id_key in (("affinities", "user_id"), ("guild_affinities", "guild_id")):
+        by_id = {item[id_key]: item for item in into[key]}
+        for item in other[key]:
+            by_id.setdefault(item[id_key], item)
+        into[key] = list(by_id.values())
+    into["affinities"].sort(key=lambda x: (x.get("dm_rank") is None, x.get("dm_rank") or 0))
+    into["guild_affinities"].sort(key=lambda x: x.get("rank") or 0)
+    for gid, ms in other["guild_visits"].items():
+        into["guild_visits"][gid] = max(ms, into["guild_visits"].get(gid, 0))
+    for gid, cid in other["guild_last_channel"].items():
+        into["guild_last_channel"].setdefault(gid, cid)
+    if sum(len(f["guild_ids"]) for f in other["folders"]) > sum(len(f["guild_ids"]) for f in into["folders"]):
+        into["folders"] = other["folders"]
+    for key in ("recent_channels", "guild_positions", "settings_guild_ids", "powerup_guild_ids"):
+        for item in other[key]:
+            if item not in into[key]:
+                into[key].append(item)
+    stamps = [x for x in (into["affinities_fetched_ms"], other["affinities_fetched_ms"]) if x]
+    into["affinities_fetched_ms"] = max(stamps) if stamps else None
+
+
+def read_and_parse(dirs: list[pathlib.Path], say: ProgressFn = _noop,
+                   problems: list[str] | None = None) -> dict:
+    """Read and parse each Local Storage database on its own, then merge the results.
+
+    LevelDB sequence numbers only order writes inside one database, so versions from
+    different folders (Discord and Canary, two machines, ...) must never be interleaved.
+    """
+    merged: dict[str, Any] = {"accounts": [], "last_account_id": None, "last_account_ids": [],
+                              "drafts": [], "searches": [], "per_account": {}}
+    for folder in dirs:
+        part = parse_versions(read_raw([folder], say, problems), say)
+        known = {a["id"]: a for a in merged["accounts"]}
+        for acct in part["accounts"]:
+            if acct["id"] not in known:
+                merged["accounts"].append(acct)
+                known[acct["id"]] = acct
+            elif not known[acct["id"]].get("username") and acct.get("username"):
+                known[acct["id"]].update(acct)
+        if part["last_account_id"]:
+            merged["last_account_id"] = part["last_account_id"]
+            if part["last_account_id"] not in merged["last_account_ids"]:
+                merged["last_account_ids"].append(part["last_account_id"])
+        for key in ("drafts", "searches"):
+            for item in part[key]:
+                if item not in merged[key]:
+                    merged[key].append(item)
+        for acct, data in part["per_account"].items():
+            if acct in merged["per_account"]:
+                _merge_account(merged["per_account"][acct], data)
+            else:
+                merged["per_account"][acct] = data
+    return merged

@@ -174,10 +174,14 @@ def main() -> int:
         try:
             if kind == "backup":
                 result, skipped = backup_mod.backup(inputs, out.parent, make_zip=True, say=say)
-                say(f"Backup saved: {result}")
-                say("It contains your login token. Keep it private.")
                 for item in skipped:
                     say(f"could not copy: {item}")
+                if result is None:
+                    messages.put(("error", "Nothing was copied: no Discord data was found in the selected "
+                                           "folders. If Discord is running, close it completely and try again."))
+                    return
+                say(f"Backup saved: {result}")
+                say("It contains your login token. Keep it private.")
                 messages.put(("done_backup", result))
             else:
                 summary = pipeline.run(inputs, out, options, say)

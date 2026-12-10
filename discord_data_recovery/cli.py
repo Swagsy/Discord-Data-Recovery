@@ -66,6 +66,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     if sys.stdout is None:  # windowed executables have no console
         sys.stdout = sys.stderr = open("nul" if sys.platform.startswith("win") else "/dev/null", "w")
+    for stream in (sys.stdout, sys.stderr):
+        # Paths and names are often not ASCII; a redirected Windows console is cp1252 and
+        # would raise UnicodeEncodeError on the first such path.
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     args = build_parser().parse_args(argv)
 
     def say(msg: str) -> None:
@@ -97,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
             say(f"{key:28} {value}")
         for w in summary.warnings:
             say(f"note: {w}")
-        say(f"\nOpen {out / 'report.html'} in your browser.")
+        say(f"\nOpen {summary.outdir / 'report.html'} in your browser.")
         return 0
 
     if args.command == "backup":
@@ -105,10 +112,14 @@ def main(argv: list[str] | None = None) -> int:
         if not inputs:
             return 2
         result, skipped = backup_mod.backup(inputs, args.output, make_zip=not args.no_zip, say=say)
-        say(f"Backup written to {result}")
-        say("It contains your login token. Keep it private and do not share it.")
         for item in skipped:
             say(f"could not copy: {item}")
+        if result is None:
+            say("Nothing was copied: no Discord data was found in what you gave. If Discord is running, "
+                "close it completely (also from the tray) and try again.")
+            return 1
+        say(f"Backup written to {result}")
+        say("It contains your login token. Keep it private and do not share it.")
         return 0
 
     # no sub-command, or "gui"

@@ -93,6 +93,17 @@ def safe_name(text: str, limit: int = 80) -> str:
             text = stem[: max(limit - len(ext) - 1, 1)] + "." + ext
         else:
             text = text[:limit]
+    # File systems limit names in bytes (255 on Linux), and non-Latin names take 2-4 bytes
+    # per character, so keep the encoded length well under that.
+    max_bytes = 150
+    if len(text.encode("utf-8")) > max_bytes:
+        stem, dot, ext = text.rpartition(".")
+        if not (dot and stem and 0 < len(ext) <= 8):
+            stem, ext = text, ""
+        tail = f".{ext}" if ext else ""
+        while stem and len((stem + tail).encode("utf-8")) > max_bytes:
+            stem = stem[:-1]
+        text = (stem.rstrip(" .") or "unnamed") + tail
     return text
 
 

@@ -32,7 +32,8 @@ def _text(value: Any) -> Any:
     return value
 
 
-def read_store(dirs: list[pathlib.Path], say: ProgressFn = _noop) -> dict[str, list[tuple[int, Any]]]:
+def read_store(dirs: list[pathlib.Path], say: ProgressFn = _noop,
+               problems: list[str] | None = None) -> dict[str, list[tuple[int, Any]]]:
     """All stored versions of every key, oldest first: ``{key: [(sequence_number, value), ...]}``."""
     from ccl_chromium_reader import ccl_chromium_indexeddb as idb
 
@@ -53,6 +54,8 @@ def read_store(dirs: list[pathlib.Path], say: ProgressFn = _noop) -> dict[str, l
                     count += 1
         except Exception as exc:  # noqa: BLE001
             say(f"  stopped reading {folder.name} early: {exc}")
+            if problems is not None:
+                problems.append(f"part of the Vencord IndexedDB data could not be read ({exc}).")
         finally:
             try:
                 db.close()      # release the file handles (matters on Windows)
@@ -147,3 +150,49 @@ def parse(versions: dict[str, list[tuple[int, Any]]]) -> dict[str, Any]:
                     summaries[f"{channel_id}:{entry.get('id')}"] = {**entry, "channel_id": str(channel_id)}
     result["summaries"] = list(summaries.values())
     return result
+
+
+def _merge_parsed(into: dict[str, Any], other: dict[str, Any]) -> None:
+    """Combine the parsed results of two different IndexedDB databases."""
+    into["accounts"] |= other["accounts"]
+    for kind in ("guilds", "groups"):
+        for account, items in other[kind].items():
+            mine = into[kind].setdefault(account, {})
+            for key, entry in items.items():
+                if key in mine:
+                    in_latest = mine[key].get("in_latest") or entry.get("in_latest")
+                    mine[key] = {**entry, **mine[key], "in_latest": bool(in_latest)}
+                else:
+                    mine[key] = entry
+    for account, rel in other["friends"].items():
+        mine = into["friends"].setdefault(account, {"friends": {}, "requests": {}})
+        for kind, people in rel.items():
+            for uid, current in people.items():
+                mine.setdefault(kind, {})[uid] = mine.get(kind, {}).get(uid, False) or current
+    for account, sessions in other["sessions"].items():
+        into["sessions"].setdefault(account, {}).update(sessions)
+    seen = {str(n.get("id") or f"{n.get('timestamp')}-{n.get('title')}") for n in into["notifications"]}
+    for n in other["notifications"]:
+        key = str(n.get("id") or f"{n.get('timestamp')}-{n.get('title')}")
+        if key not in seen:
+            seen.add(key)
+            into["notifications"].append(n)
+    into["notifications"].sort(key=lambda n: n.get("timestamp") or 0)
+    have = {f"{s.get('channel_id')}:{s.get('id')}" for s in into["summaries"]}
+    into["summaries"] += [s for s in other["summaries"] if f"{s.get('channel_id')}:{s.get('id')}" not in have]
+
+
+def read_and_parse(dirs: list[pathlib.Path], say: ProgressFn = _noop,
+                   problems: list[str] | None = None) -> tuple[list[str], dict[str, Any]]:
+    """Read and parse each IndexedDB database on its own, then merge the results.
+
+    Returns ``(store_keys, parsed)``. Sequence numbers only order writes inside one LevelDB,
+    so "latest snapshot" is decided per database and never across databases.
+    """
+    merged = parse({})
+    keys: set[str] = set()
+    for folder in dirs:
+        versions = read_store([folder], say, problems)
+        keys |= set(versions)
+        _merge_parsed(merged, parse(versions))
+    return sorted(keys), merged

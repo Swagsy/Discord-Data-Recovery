@@ -82,9 +82,11 @@ class CacheIndex:
     caches: list = field(default_factory=list)
     items: list[CacheItem] = field(default_factory=list)
     total_entries: int = 0
+    warnings: list[str] = field(default_factory=list)
 
 
-def open_cache(path: pathlib.Path, tmp_root: pathlib.Path, say: ProgressFn = _noop):
+def open_cache(path: pathlib.Path, tmp_root: pathlib.Path, say: ProgressFn = _noop,
+               problems: list[str] | None = None):
     """Open a cache folder read-only; fall back to a temporary copy if the files are locked."""
     from ccl_chromium_reader import ccl_chromium_cache as cc
 
@@ -97,24 +99,30 @@ def open_cache(path: pathlib.Path, tmp_root: pathlib.Path, say: ProgressFn = _no
     except PermissionError:
         say("  cache files are locked, copying them first (this can take a moment) ...")
         copy = tmp_root / f"cache_copy_{abs(hash(str(path))) % 10**6}"
-        shutil.copytree(path, copy, dirs_exist_ok=True, copy_function=_copy_ignoring_errors)
+        failed: list[str] = []
+
+        def copy_or_skip(src: str, dst: str) -> None:
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                failed.append(src)
+
+        shutil.copytree(path, copy, dirs_exist_ok=True, copy_function=copy_or_skip)
+        if failed and problems is not None:
+            problems.append(f"{len(failed)} cache file(s) in {path} were locked and could not be read."
+                            " If Discord is running, close it completely (also from the tray) and run again.")
         return cls(copy)
-
-
-def _copy_ignoring_errors(src: str, dst: str) -> None:
-    try:
-        shutil.copy2(src, dst)
-    except OSError:
-        pass
 
 
 def build_index(dirs: list[pathlib.Path], tmp_root: pathlib.Path, say: ProgressFn = _noop) -> CacheIndex:
     index = CacheIndex()
     for folder in dirs:
         try:
-            cache = open_cache(folder, tmp_root, say)
+            cache = open_cache(folder, tmp_root, say, index.warnings)
         except Exception as exc:  # noqa: BLE001
             say(f"  could not open cache {folder}: {exc}")
+            index.warnings.append(f"could not read the cache in {folder} ({exc})."
+                                  " If Discord is running, close it completely (also from the tray) and run again.")
             continue
         if cache is None:
             continue

@@ -67,10 +67,32 @@ def _strip_query(url: str) -> str:
 # Run
 # ---------------------------------------------------------------------------
 
+def _fresh_outdir(outdir: pathlib.Path, say: ProgressFn) -> pathlib.Path:
+    """Never mix two runs: an output folder that already has files gets a numbered sibling.
+
+    Otherwise old images pile up next to new copies, and transcripts from an earlier run
+    (perhaps of an account that is excluded now) would stay in the report folder.
+    """
+    def used(p: pathlib.Path) -> bool:
+        try:
+            return p.exists() and (not p.is_dir() or any(p.iterdir()))
+        except OSError:
+            return True
+
+    if not used(outdir):
+        return outdir
+    n = 2
+    while used(outdir.with_name(f"{outdir.name} ({n})")):
+        n += 1
+    fresh = outdir.with_name(f"{outdir.name} ({n})")
+    say(f"{outdir} already has files in it, writing to {fresh} instead")
+    return fresh
+
+
 def run(inputs: list[pathlib.Path], outdir: pathlib.Path, options: Options | None = None,
         say: ProgressFn = _noop) -> Summary:
     options = options or Options()
-    outdir = pathlib.Path(outdir)
+    outdir = _fresh_outdir(pathlib.Path(outdir).expanduser(), say)
     outdir.mkdir(parents=True, exist_ok=True)
     summary = Summary(outdir=outdir)
     workdir = sources.make_workdir()
@@ -93,23 +115,23 @@ def run(inputs: list[pathlib.Path], outdir: pathlib.Path, options: Options | Non
         # --- Vencord (IndexedDB) ---------------------------------------------------------
         vencord: dict[str, Any] = {"accounts": set(), "guilds": {}, "groups": {}, "friends": {}, "sessions": {},
                                    "notifications": [], "summaries": []}
-        raw_store: dict[str, list] = {}
+        raw_store: list[str] = []
         if layout.idb:
             say("Reading IndexedDB (Vencord plugin data) ...")
-            raw_store = extract_vencord.read_store(layout.idb, say)
-            vencord = extract_vencord.parse(raw_store)
+            raw_store, vencord = extract_vencord.read_and_parse(layout.idb, say, summary.warnings)
 
         # --- Local Storage ----------------------------------------------------------------
         ls: dict[str, Any] = {"accounts": [], "last_account_id": None, "drafts": [], "searches": [], "per_account": {}}
         if layout.ls:
             say("Reading Local Storage ...")
-            ls = extract_localstorage.parse_versions(extract_localstorage.read_raw(layout.ls, say), say)
+            ls = extract_localstorage.read_and_parse(layout.ls, say, summary.warnings)
 
         # --- Cache --------------------------------------------------------------------------
         harvest = extract_cache.Harvest()
         if layout.cache:
             say("Reading HTTP cache ...")
             index = extract_cache.build_index(layout.cache, workdir, say)
+            summary.warnings.extend(index.warnings)
             harvest = extract_cache.harvest_api(index, say)
 
         # --- Browser history and official data export --------------------------------------
@@ -178,7 +200,7 @@ def build_model(vencord: dict, ls: dict, index: Any, harvest: Any, excluded: set
     accounts = []
     for acct in sorted(account_ids):
         accounts.append({"id": acct, "username": names.get(acct, ""), "included": acct not in excluded,
-                         "last_signed_in": acct == ls.get("last_account_id")})
+                         "last_signed_in": acct in (ls.get("last_account_ids") or [ls.get("last_account_id")])})
     included = [a["id"] for a in accounts if a["included"]]
 
     # ---- guilds ---------------------------------------------------------------------------
@@ -424,6 +446,7 @@ def write_images(index: Any, outdir: pathlib.Path, model: dict, options: Options
     root = outdir / "images"
     manifest: list[dict] = []
     skipped: dict[str, int] = {}
+    failed_writes: list[str] = []
     done = 0
     total = sum(len(v) for v in selected.values())
     for category, items in selected.items():
@@ -468,15 +491,24 @@ def write_images(index: Any, outdir: pathlib.Path, model: dict, options: Options
                 ids = "__".join(str(v) for k, v in info.items() if k not in ("ext", "_variants"))
                 rel = pathlib.Path(category) / f"{safe_name(ids, 100)}.{ext}"
             target = root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                target = target.with_name(f"{target.stem}__{abs(hash(used.key)) % 10**5}{target.suffix}")
-            target.write_bytes(body)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    target = target.with_name(f"{target.stem}__{abs(hash(used.key)) % 10**5}{target.suffix}")
+                target.write_bytes(body)
+            except OSError as exc:
+                # One bad file (path too long, disk full, antivirus lock) must not cost the whole report.
+                failed_writes.append(f"{rel} ({exc.strerror or exc})")
+                continue
             manifest.append({
                 "category": category, "file": str(pathlib.Path("images") / target.relative_to(root)).replace("\\", "/"),
                 "bytes": len(body), "source_url": _strip_query(used.url.split("https://")[-1]),
                 **{k: v for k, v in info.items() if k in ("user_id", "guild_id", "channel_id", "attachment_id", "hash")},
             })
+    if failed_writes:
+        model["warnings"].append(
+            f"{len(failed_writes)} image(s) could not be saved, for example {failed_writes[0]}. "
+            "A shorter output folder path or more free disk space usually helps.")
     if skipped:
         detail = ", ".join(f"{n} {c.replace('_', ' ')}" for c, n in sorted(skipped.items(), key=lambda kv: -kv[1]))
         model["warnings"].append(
@@ -513,7 +545,7 @@ def _channel_label(model: dict, cid: str) -> str:
     return f"channel {cid}"
 
 
-def write_outputs(outdir: pathlib.Path, model: dict, options: Options, raw_store: dict, say: ProgressFn) -> dict[str, int]:
+def write_outputs(outdir: pathlib.Path, model: dict, options: Options, raw_store: list[str], say: ProgressFn) -> dict[str, int]:
     names = {a["id"]: a["username"] for a in model["accounts"]}
 
     guild_rows = [{

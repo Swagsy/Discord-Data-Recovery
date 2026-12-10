@@ -105,9 +105,13 @@ def write_html(path: pathlib.Path, model: dict, counts: dict) -> None:
         by_channel[m["channel_id"]] = by_channel.get(m["channel_id"], 0) + 1
     from .pipeline import _channel_label  # local import avoids a cycle at module load
     from .util import safe_name
+    def transcript(cid: str) -> str:
+        rel = f"messages/{safe_name(_channel_label(model, cid), 50)}__{cid}.txt"
+        # With --no-messages no transcripts are written, so there is nothing to link to.
+        return _link(rel, "transcript") if (path.parent / rel).is_file() else ""
+
     parts.append(_table("Cached message history", ["Channel", "Messages", "File"], [[
-        _e(_channel_label(model, cid)), _e(n),
-        _link(f"messages/{safe_name(_channel_label(model, cid), 50)}__{cid}.txt", "transcript")]
+        _e(_channel_label(model, cid)), _e(n), transcript(cid)]
         for cid, n in sorted(by_channel.items(), key=lambda kv: -kv[1])]))
 
     parts.append(_table("Browser history", ["Last visit", "Server", "Channel / DM", "Visits", "Link"], [[

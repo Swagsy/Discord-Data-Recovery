@@ -255,12 +255,16 @@ def analyze(root: pathlib.Path, workdir: pathlib.Path, say: ProgressFn = _noop) 
     root = pathlib.Path(root)
     layout = Layout()
     stage = workdir / "leveldb"
-    counter = {"n": 0}
     loose: list[list[pathlib.Path]] = []
 
+    def unique_dir(parent: pathlib.Path, prefix: str) -> pathlib.Path:
+        # analyze() runs once per input with the same workdir, so names must be unique
+        # across calls, or a second input would overwrite the first one's staged files.
+        parent.mkdir(parents=True, exist_ok=True)
+        return pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+
     def stage_dir(kind: str, files: list[pathlib.Path]) -> pathlib.Path | None:
-        counter["n"] += 1
-        dest = stage / f"{kind}_{counter['n']:02d}"
+        dest = unique_dir(stage, f"{kind}_")
         if copy_files(files, dest, layout.notes) == 0:
             return None
         return dest
@@ -294,14 +298,14 @@ def analyze(root: pathlib.Path, workdir: pathlib.Path, say: ProgressFn = _noop) 
                     layout.ls.append(staged)
             continue
         if datapackage.is_package_root(list(filenames), list(dirnames)) and (
-                (here / "messages" / "index.json").is_file() or (here / "servers" / "index.json").is_file()):
+                datapackage.child(datapackage.child(here, "messages"), "index.json").is_file()
+                or datapackage.child(datapackage.child(here, "servers"), "index.json").is_file()):
             layout.packages.append(here)
             dirnames[:] = []
             continue
         for fname in filenames:
             if fname in ("History", "places.sqlite") and browser_history.is_sqlite(here / fname):
-                counter["n"] += 1
-                dest = workdir / "history" / f"{counter['n']:02d}"
+                dest = unique_dir(workdir / "history", "h_")
                 wal = here / f"{fname}-wal"
                 if copy_files([here / fname] + ([wal] if wal.exists() else []), dest, layout.notes):
                     layout.history.append(dest / fname)
